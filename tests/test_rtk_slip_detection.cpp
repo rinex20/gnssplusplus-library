@@ -12,6 +12,9 @@ using libgnss::rtk_slip_detection::detectDopplerSlip;
 using libgnss::rtk_slip_detection::detectDopplerSlipWithBaseSpan;
 using libgnss::rtk_slip_detection::detectCodeSlip;
 using libgnss::rtk_slip_detection::detectDopplerSlipFromResidual;
+using libgnss::rtk_slip_detection::detectDopplerSlipFromResiduals;
+using libgnss::rtk_slip_detection::phaseRateSlipResidualM;
+using libgnss::rtk_slip_detection::predictionPasses;
 using libgnss::rtk_slip_detection::dopplerCommonBiasM;
 using libgnss::rtk_slip_detection::dopplerSlipResidualM;
 using libgnss::rtk_slip_detection::dopplerSpansDiffer;
@@ -451,7 +454,7 @@ TEST(RTKSlipDetectionTest, DopplerResidualMatchesTheDetectorDecision) {
 }
 
 TEST(RTKSlipDetectionTest, DopplerCommonBiasIsTheMedianOfFiniteResiduals) {
-    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({48.8, 48.9, 49.0, 48.7, 55.0}), 48.8);
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({48.8, 48.9, 49.0, 48.7, 55.0}), 48.9);
     EXPECT_DOUBLE_EQ(dopplerCommonBiasM({1.0, 2.0, 3.0, 10.0}), 2.5);
     EXPECT_DOUBLE_EQ(dopplerCommonBiasM({1.0, kNaN, 2.0, 3.0, 4.0}), 2.5);
     // Too few residuals for a clean majority: no common term.
@@ -478,6 +481,29 @@ TEST(RTKSlipDetectionTest, SlipStandsOutOfTheCommonBias) {
     EXPECT_FALSE(detectDopplerSlipFromResidual(std::numeric_limits<double>::quiet_NaN(), 0.0,
                                                0.10));
     EXPECT_FALSE(detectDopplerSlipFromResidual(1.0, 0.0, 0.0));
+}
+
+TEST(RTKSlipDetectionTest, SlipNeedsBothDopplerPredictionsToFail) {
+    // Current prediction fails, previous one passes: a one-epoch Doppler error.
+    EXPECT_FALSE(detectDopplerSlipFromResiduals(49.8, 48.8, 48.85, 48.8, 0.2));
+    // Both fail: a slip.
+    EXPECT_TRUE(detectDopplerSlipFromResiduals(49.8, 48.8, 49.85, 48.8, 0.2));
+    // Current passes: never a slip.
+    EXPECT_FALSE(detectDopplerSlipFromResiduals(48.9, 48.8, 60.0, 48.8, 0.2));
+    // No previous Doppler: the current prediction decides alone.
+    EXPECT_TRUE(detectDopplerSlipFromResiduals(49.8, 48.8, kNaN, 48.8, 0.2));
+    EXPECT_FALSE(detectDopplerSlipFromResiduals(48.9, 48.8, kNaN, 48.8, 0.2));
+}
+
+TEST(RTKSlipDetectionTest, PhaseRateResidualScalesThePreviousChange) {
+    EXPECT_DOUBLE_EQ(phaseRateSlipResidualM(2.0, 1.0, 1.0, 0.5), 0.0);
+    EXPECT_DOUBLE_EQ(phaseRateSlipResidualM(-2.5, -1.0, -2.0, -1.0), -0.5);
+    EXPECT_TRUE(std::isnan(phaseRateSlipResidualM(2.0, 1.0, kNaN, 1.0)));
+    EXPECT_TRUE(std::isnan(phaseRateSlipResidualM(2.0, 1.0, 1.0, -1.0)));
+    EXPECT_TRUE(std::isnan(phaseRateSlipResidualM(2.0, 1.0, 1.0, 0.0)));
+    EXPECT_TRUE(predictionPasses(5.1, 5.0, 0.2));
+    EXPECT_FALSE(predictionPasses(5.3, 5.0, 0.2));
+    EXPECT_FALSE(predictionPasses(kNaN, 5.0, 0.2));
 }
 
 }  // namespace

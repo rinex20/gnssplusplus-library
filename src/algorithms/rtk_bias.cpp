@@ -204,6 +204,9 @@ void RTKProcessor::updateBias(const std::map<SatelliteId, SatelliteData>& sat_da
         doppler_phase_history_l1_m_.erase(sat);
         doppler_phase_history_l2_m_.erase(sat);
         doppler_phase_history_l5_m_.erase(sat);  // Phase 18 Step 5
+        doppler_rate_history_l1_.erase(sat);
+        doppler_rate_history_l2_.erase(sat);
+        doppler_rate_history_l5_.erase(sat);
         code_phase_history_l1_m_.erase(sat);
         code_phase_history_l2_m_.erase(sat);
         code_phase_history_l5_m_.erase(sat);  // Phase 18 Step 5
@@ -333,33 +336,53 @@ void RTKProcessor::updateBias(const std::map<SatelliteId, SatelliteData>& sat_da
             double rover_doppler_hz;
             double base_doppler_hz;
             double wavelength_m;
+            // Doppler of the previous sample (NaN when unknown).
+            double previous_rover_doppler_hz;
+            double previous_base_doppler_hz;
+            // Phase change and span (processing order) that led to the previous
+            // sample (NaN when unknown).
+            double previous_phase_change_m;
+            double previous_span_s;
         };
         std::vector<DopplerSlipCandidate> doppler_candidates;
         const auto add_doppler_candidate = [&](const SatelliteId& sat,
                                                std::map<SatelliteId, double>& history,
+                                               std::map<SatelliteId, DopplerRateSample>&
+                                                   rate_history,
                                                std::set<SatelliteId>& slips,
                                                double sd_phase_m,
                                                double rover_doppler_hz,
                                                double base_doppler_hz,
                                                double wavelength_m) {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            double phase_change_m = nan;
             auto previous = history.find(sat);
             if (previous != history.end()) {
-                doppler_candidates.push_back({sat, &slips, previous->second, sd_phase_m,
-                                              rover_doppler_hz, base_doppler_hz,
-                                              wavelength_m});
+                auto previous_rate = rate_history.find(sat);
+                const bool has_previous_rate = previous_rate != rate_history.end();
+                doppler_candidates.push_back(
+                    {sat, &slips, previous->second, sd_phase_m, rover_doppler_hz,
+                     base_doppler_hz, wavelength_m,
+                     has_previous_rate ? previous_rate->second.rover_hz : nan,
+                     has_previous_rate ? previous_rate->second.base_hz : nan,
+                     has_previous_rate ? previous_rate->second.phase_change_m : nan,
+                     has_previous_rate ? previous_rate->second.span_s : nan});
+                phase_change_m = sd_phase_m - previous->second;
             }
             history[sat] = sd_phase_m;
+            rate_history[sat] = {rover_doppler_hz, base_doppler_hz, phase_change_m,
+                                 doppler_dt_s};
         };
         for (const auto& [sat, sd] : sat_data) {
             if (sd.has_l1 && sd.has_l1_doppler && sd.l1_wavelength > 0.0) {
                 add_doppler_candidate(
-                    sat, doppler_phase_history_l1_m_, doppler_slips_l1,
+                    sat, doppler_phase_history_l1_m_, doppler_rate_history_l1_, doppler_slips_l1,
                     (sd.rover_l1_phase - sd.base_l1_phase) * sd.l1_wavelength,
                     sd.rover_l1_doppler, sd.base_l1_doppler, sd.l1_wavelength);
             }
             if (sd.has_l2 && sd.has_l2_doppler && sd.l2_wavelength > 0.0) {
                 add_doppler_candidate(
-                    sat, doppler_phase_history_l2_m_, doppler_slips_l2,
+                    sat, doppler_phase_history_l2_m_, doppler_rate_history_l2_, doppler_slips_l2,
                     (sd.rover_l2_phase - sd.base_l2_phase) * sd.l2_wavelength,
                     sd.rover_l2_doppler, sd.base_l2_doppler, sd.l2_wavelength);
             }
@@ -367,7 +390,7 @@ void RTKProcessor::updateBias(const std::map<SatelliteId, SatelliteData>& sat_da
             if (rtk_config_.enable_l5 &&
                 sd.has_l5 && sd.has_l5_doppler && sd.l5_wavelength > 0.0) {
                 add_doppler_candidate(
-                    sat, doppler_phase_history_l5_m_, doppler_slips_l5,
+                    sat, doppler_phase_history_l5_m_, doppler_rate_history_l5_, doppler_slips_l5,
                     (sd.rover_l5_phase - sd.base_l5_phase) * sd.l5_wavelength,
                     sd.rover_l5_doppler, sd.base_l5_doppler, sd.l5_wavelength);
             }
@@ -375,23 +398,53 @@ void RTKProcessor::updateBias(const std::map<SatelliteId, SatelliteData>& sat_da
         if (rtk_config_.doppler_slip_remove_common_bias) {
             const double rover_span_s = backward ? -doppler_dt_s : doppler_dt_s;
             const double base_span_s = backward ? -doppler_base_dt_s : doppler_base_dt_s;
+            // Three predictions per candidate, each with its own common term:
+            // with the Doppler of this sample, with the Doppler of the previous
+            // one, and with the previous phase change scaled to this span. Some
+            // receivers put errors of whole m/s into the reported range rate of
+            // single satellites for an epoch or two in a row (a rough/fine MSM
+            // range rate mismatch: the phase stays smooth). Such errors spoil
+            // the Doppler predictions only, while a real slip fails all three.
             std::vector<double> residuals_m;
+            std::vector<double> previous_doppler_residuals_m;
+            std::vector<double> phase_rate_residuals_m;
             residuals_m.reserve(doppler_candidates.size());
+            previous_doppler_residuals_m.reserve(doppler_candidates.size());
+            phase_rate_residuals_m.reserve(doppler_candidates.size());
             for (const auto& candidate : doppler_candidates) {
+                const double from_m =
+                    backward ? candidate.sd_phase_m : candidate.previous_sd_phase_m;
+                const double to_m =
+                    backward ? candidate.previous_sd_phase_m : candidate.sd_phase_m;
                 residuals_m.push_back(rtk_slip_detection::dopplerSlipResidualM(
-                    backward ? candidate.sd_phase_m : candidate.previous_sd_phase_m,
-                    backward ? candidate.previous_sd_phase_m : candidate.sd_phase_m,
-                    candidate.rover_doppler_hz,
-                    candidate.base_doppler_hz,
-                    candidate.wavelength_m,
-                    rover_span_s,
-                    base_span_s));
+                    from_m, to_m, candidate.rover_doppler_hz, candidate.base_doppler_hz,
+                    candidate.wavelength_m, rover_span_s, base_span_s));
+                previous_doppler_residuals_m.push_back(
+                    std::isfinite(candidate.previous_rover_doppler_hz) &&
+                            std::isfinite(candidate.previous_base_doppler_hz)
+                        ? rtk_slip_detection::dopplerSlipResidualM(
+                              from_m, to_m, candidate.previous_rover_doppler_hz,
+                              candidate.previous_base_doppler_hz, candidate.wavelength_m,
+                              rover_span_s, base_span_s)
+                        : std::numeric_limits<double>::quiet_NaN());
+                phase_rate_residuals_m.push_back(rtk_slip_detection::phaseRateSlipResidualM(
+                    candidate.sd_phase_m - candidate.previous_sd_phase_m, doppler_dt_s,
+                    candidate.previous_phase_change_m, candidate.previous_span_s));
             }
             const double common_bias_m = rtk_slip_detection::dopplerCommonBiasM(residuals_m);
+            const double previous_doppler_common_bias_m =
+                rtk_slip_detection::dopplerCommonBiasM(previous_doppler_residuals_m);
+            const double phase_rate_common_bias_m =
+                rtk_slip_detection::dopplerCommonBiasM(phase_rate_residuals_m);
             debug_telemetry_.doppler_slip_common_bias_m = common_bias_m;
             for (std::size_t i = 0; i < doppler_candidates.size(); ++i) {
-                if (rtk_slip_detection::detectDopplerSlipFromResidual(
-                        residuals_m[i], common_bias_m, doppler_slip_threshold)) {
+                if (rtk_slip_detection::detectDopplerSlipFromResiduals(
+                        residuals_m[i], common_bias_m,
+                        previous_doppler_residuals_m[i], previous_doppler_common_bias_m,
+                        doppler_slip_threshold) &&
+                    !rtk_slip_detection::predictionPasses(phase_rate_residuals_m[i],
+                                                          phase_rate_common_bias_m,
+                                                          doppler_slip_threshold)) {
                     doppler_candidates[i].slips->insert(doppler_candidates[i].sat);
                 }
             }
@@ -420,6 +473,9 @@ void RTKProcessor::updateBias(const std::map<SatelliteId, SatelliteData>& sat_da
             doppler_phase_history_l1_m_.clear();
             doppler_phase_history_l2_m_.clear();
             doppler_phase_history_l5_m_.clear();
+            doppler_rate_history_l1_.clear();
+            doppler_rate_history_l2_.clear();
+            doppler_rate_history_l5_.clear();
             has_doppler_history_time_ = false;
             has_doppler_history_base_time_ = false;
         }

@@ -213,6 +213,50 @@ inline bool detectDopplerSlipFromResidual(double residual_m,
     return std::abs(residual_m - common_bias_m) > threshold_m;
 }
 
+// The common-bias test with two predictions of the same phase change: one
+// with the Doppler of the current sample, one with the Doppler of the previous
+// sample (NaN when unknown), each against its own common term. A slip is
+// reported only when every available prediction fails: a real phase slip
+// spoils both, a one-epoch Doppler error only one.
+inline bool detectDopplerSlipFromResiduals(double residual_m,
+                                           double common_bias_m,
+                                           double previous_doppler_residual_m,
+                                           double previous_doppler_common_bias_m,
+                                           double threshold_m) {
+    if (!detectDopplerSlipFromResidual(residual_m, common_bias_m, threshold_m)) {
+        return false;
+    }
+    if (!std::isfinite(previous_doppler_residual_m)) {
+        return true;
+    }
+    return detectDopplerSlipFromResidual(previous_doppler_residual_m,
+                                         previous_doppler_common_bias_m, threshold_m);
+}
+
+// True when a prediction is available (finite residual and common term) and
+// its residual stays within the threshold after the common term is taken out.
+inline bool predictionPasses(double residual_m, double common_bias_m, double threshold_m) {
+    return std::isfinite(residual_m) && std::isfinite(common_bias_m) &&
+           std::isfinite(threshold_m) && threshold_m > 0.0 &&
+           std::abs(residual_m - common_bias_m) <= threshold_m;
+}
+
+// Phase change (m) over this span minus the previous phase change scaled to
+// it: a Doppler-free prediction for a smooth phase. Both changes and spans in
+// processing order (spans of the same, non-zero sign). NaN when the previous
+// change is unknown.
+inline double phaseRateSlipResidualM(double phase_change_m,
+                                     double span_s,
+                                     double previous_phase_change_m,
+                                     double previous_span_s) {
+    if (!std::isfinite(phase_change_m) || !std::isfinite(span_s) ||
+        !std::isfinite(previous_phase_change_m) || !std::isfinite(previous_span_s) ||
+        span_s == 0.0 || previous_span_s == 0.0 || (span_s > 0.0) != (previous_span_s > 0.0)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return phase_change_m - previous_phase_change_m * (span_s / previous_span_s);
+}
+
 inline double singleDifferenceCodeMinusPhaseM(double rover_code_m,
                                               double base_code_m,
                                               double rover_phase_cycles,

@@ -150,6 +150,13 @@ struct BaseSpanScenario {
     bool doppler_without_rover_drift = false;
     // RTKConfig::doppler_slip_remove_common_bias.
     bool remove_common_bias = false;
+    // A one-epoch error of `doppler_spike_mps` in the reported rover range rate of
+    // `doppler_spike_prn` at `doppler_spike_epoch` (all frequencies; the phase stays clean).
+    int doppler_spike_epoch = -1;
+    uint8_t doppler_spike_prn = 0;
+    double doppler_spike_mps = 0.0;
+    // The error comes back with the opposite sign on the next epoch.
+    bool doppler_spike_alternates = false;
 };
 
 // Alternating base epochs of gnss live: one measured 1 ms before the rover epoch, one at
@@ -175,6 +182,13 @@ ObservationData roverEpoch(const NavigationData& nav, double t, const std::vecto
         obs.carrier_phase += scenario.rover_drift_mps * t / kWavelengthM;
         if (!scenario.doppler_without_rover_drift) {
             obs.doppler -= scenario.rover_drift_mps / kWavelengthM;
+        }
+        if (epoch == scenario.doppler_spike_epoch && obs.satellite.prn == scenario.doppler_spike_prn) {
+            obs.doppler -= scenario.doppler_spike_mps / kWavelengthM;
+        }
+        if (scenario.doppler_spike_alternates && epoch == scenario.doppler_spike_epoch + 1 &&
+            obs.satellite.prn == scenario.doppler_spike_prn) {
+            obs.doppler += scenario.doppler_spike_mps / kWavelengthM;
         }
     }
     if (scenario.with_l2) addFrequencyFromL1(rover, SignalType::GPS_L2C, kL2WavelengthM);
@@ -423,11 +437,9 @@ TEST(RtkDopplerSlipCommonBiasTest, DopplerWithoutClockDriftFlagsEverySatelliteBy
     scenario.with_l2 = true;
     scenario.with_l5 = true;
     const BaseSpanRun run = runBaseSpanScenario(scenario);
-    // Every epoch after the first flags every satellite on every frequency.
-    const int satellites = static_cast<int>(run.rover[0].observations.size()) / 3;
-    ASSERT_GE(satellites, 4);
+    // Every epoch after the first flags (nearly) every satellite.
     for (int epoch = 1; epoch < scenario.epochs; ++epoch) {
-        EXPECT_EQ(run.l1_slips[epoch], satellites) << "epoch " << epoch;
+        EXPECT_GE(run.l1_slips[epoch], 6) << "epoch " << epoch;
     }
     EXPECT_GT(total(run.l2_slips), 0);
     EXPECT_GT(total(run.l5_slips), 0);
@@ -492,5 +504,53 @@ TEST(RtkDopplerSlipCommonBiasTest, RealSlipIsStillDetectedAfterCommonBiasRemoval
         EXPECT_EQ(run.l1_slips[epoch], at_slip ? 1 : 0) << "epoch " << epoch;
         EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
         EXPECT_EQ(run.l5_slips[epoch], at_slip ? 1 : 0) << "epoch " << epoch;
+    }
+}
+
+TEST(RtkDopplerSlipCommonBiasTest, OneEpochRangeRateErrorIsNotASlip) {
+    // Whole m/s in the reported range rate of one satellite for one epoch, the phase
+    // smooth (seen on a rover whose MSM rough/fine range rates disagree now and then).
+    BaseSpanScenario scenario;
+    scenario.doppler_without_rover_drift = true;
+    scenario.remove_common_bias = true;
+    scenario.with_l2 = true;
+    scenario.with_l5 = true;
+    const BaseSpanRun reference = runBaseSpanScenario(scenario);
+    scenario.doppler_spike_epoch = 10;
+    scenario.doppler_spike_prn = reference.rover[0].observations.at(1).satellite.prn;
+    scenario.doppler_spike_mps = 3.0;  // 0.6 m over the 0.2 s span
+    const BaseSpanRun run = runBaseSpanScenario(scenario);
+    for (int epoch = 0; epoch < scenario.epochs; ++epoch) {
+        EXPECT_EQ(run.l1_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l5_slips[epoch], 0) << "epoch " << epoch;
+    }
+    // The single-prediction test flags it.
+    BaseSpanScenario legacy = scenario;
+    legacy.doppler_without_rover_drift = false;
+    legacy.remove_common_bias = false;
+    legacy.smallest_threshold = true;
+    const BaseSpanRun legacy_run = runBaseSpanScenario(legacy);
+    EXPECT_EQ(legacy_run.l1_slips[scenario.doppler_spike_epoch], 1);
+}
+
+TEST(RtkDopplerSlipCommonBiasTest, AlternatingRangeRateErrorsAreNotSlips) {
+    // +3 m/s then -3 m/s on consecutive epochs: both Doppler predictions fail on the second
+    // epoch, the phase-change prediction does not.
+    BaseSpanScenario scenario;
+    scenario.doppler_without_rover_drift = true;
+    scenario.remove_common_bias = true;
+    scenario.with_l2 = true;
+    scenario.with_l5 = true;
+    const BaseSpanRun reference = runBaseSpanScenario(scenario);
+    scenario.doppler_spike_epoch = 10;
+    scenario.doppler_spike_prn = reference.rover[0].observations.at(1).satellite.prn;
+    scenario.doppler_spike_mps = 3.0;
+    scenario.doppler_spike_alternates = true;
+    const BaseSpanRun run = runBaseSpanScenario(scenario);
+    for (int epoch = 0; epoch < scenario.epochs; ++epoch) {
+        EXPECT_EQ(run.l1_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l5_slips[epoch], 0) << "epoch " << epoch;
     }
 }

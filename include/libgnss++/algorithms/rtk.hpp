@@ -1886,6 +1886,20 @@ private:
     std::map<SatelliteId, double> doppler_phase_history_l1_m_;
     std::map<SatelliteId, double> doppler_phase_history_l2_m_;
     std::map<SatelliteId, double> doppler_phase_history_l5_m_;  // Phase 18 Step 5
+    // Rover and base Doppler (Hz) of the same samples, used by the
+    // common-bias Doppler slip test (doppler_slip_remove_common_bias) as a
+    // second prediction that a one-epoch Doppler error does not share.
+    struct DopplerRateSample {
+        double rover_hz = 0.0;
+        double base_hz = 0.0;
+        // Single-difference phase change (m) that led to this sample and its
+        // span (s), signed in processing order; NaN when unknown.
+        double phase_change_m = std::numeric_limits<double>::quiet_NaN();
+        double span_s = std::numeric_limits<double>::quiet_NaN();
+    };
+    std::map<SatelliteId, DopplerRateSample> doppler_rate_history_l1_;
+    std::map<SatelliteId, DopplerRateSample> doppler_rate_history_l2_;
+    std::map<SatelliteId, DopplerRateSample> doppler_rate_history_l5_;
     // Time of the observations the doppler_phase_history_* maps hold. The
     // Doppler/phase slip test must use the interval between the stored sample
     // and the current one; the generic state dt (time since the last
