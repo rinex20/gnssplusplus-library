@@ -314,6 +314,12 @@ public:
         double cycle_slip_threshold = 0.05;
         bool enable_doppler_slip_detection = true;
         double doppler_slip_threshold = 0.20;
+        /// Take the per-epoch median Doppler residual (common to every
+        /// satellite and signal) out before the Doppler slip test. For
+        /// receivers whose carrier phase carries the receiver clock drift
+        /// but whose Doppler does not (or the reverse); see
+        /// rtk_slip_detection::dopplerCommonBiasM().
+        bool doppler_slip_remove_common_bias = false;
         bool enable_code_slip_detection = true;
         double code_slip_threshold = 5.0;
         bool use_dynamic_slip_threshold_floor = true;
@@ -1077,6 +1083,9 @@ public:
         double wide_lane_max_distance = std::numeric_limits<double>::quiet_NaN();
 
         int gf_slip_count = 0;
+        /// Common-mode Doppler residual removed this epoch (m), 0 unless
+        /// doppler_slip_remove_common_bias is set.
+        double doppler_slip_common_bias_m = 0.0;
         int doppler_slip_l1_count = 0;
         int doppler_slip_l2_count = 0;
         int doppler_slip_l5_count = 0;  // Phase 18 Step 5

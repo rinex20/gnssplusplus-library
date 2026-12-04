@@ -145,6 +145,11 @@ struct BaseSpanScenario {
     // Lower the Doppler slip threshold to its smallest effective value (0.10 m)
     // so that a one-cycle L1 slip (0.19 m) is detectable.
     bool smallest_threshold = false;
+    // The rover Doppler leaves out the rover clock drift that its carrier phase carries
+    // (receivers that steer or smooth the phase with the clock but report a clean Doppler).
+    bool doppler_without_rover_drift = false;
+    // RTKConfig::doppler_slip_remove_common_bias.
+    bool remove_common_bias = false;
 };
 
 // Alternating base epochs of gnss live: one measured 1 ms before the rover epoch, one at
@@ -155,6 +160,7 @@ struct BaseSpanRun {
     std::vector<int> l1_slips;
     std::vector<int> l2_slips;
     std::vector<int> l5_slips;
+    std::vector<double> common_bias_m;
     std::vector<bool> valid;
     std::vector<ObservationData> rover;
     std::vector<ObservationData> base;
@@ -167,7 +173,9 @@ ObservationData roverEpoch(const NavigationData& nav, double t, const std::vecto
     rover.receiver_position = kRover;
     for (auto& obs : rover.observations) {
         obs.carrier_phase += scenario.rover_drift_mps * t / kWavelengthM;
-        obs.doppler -= scenario.rover_drift_mps / kWavelengthM;
+        if (!scenario.doppler_without_rover_drift) {
+            obs.doppler -= scenario.rover_drift_mps / kWavelengthM;
+        }
     }
     if (scenario.with_l2) addFrequencyFromL1(rover, SignalType::GPS_L2C, kL2WavelengthM);
     if (scenario.with_l5) addFrequencyFromL1(rover, SignalType::GPS_L5, kL5WavelengthM);
@@ -207,6 +215,7 @@ BaseSpanRun runBaseSpanScenario(const BaseSpanScenario& scenario) {
         config.use_dynamic_slip_threshold_floor = false;
         config.doppler_slip_threshold = 0.10;
     }
+    config.doppler_slip_remove_common_bias = scenario.remove_common_bias;
     auto processor = std::make_unique<RTKProcessor>(config);
     ProcessorConfig processor_config;
     processor_config.elevation_mask = 5.0;
@@ -223,6 +232,7 @@ BaseSpanRun runBaseSpanScenario(const BaseSpanScenario& scenario) {
         run.l1_slips.push_back(telemetry.doppler_slip_l1_count);
         run.l2_slips.push_back(telemetry.doppler_slip_l2_count);
         run.l5_slips.push_back(telemetry.doppler_slip_l5_count);
+        run.common_bias_m.push_back(telemetry.doppler_slip_common_bias_m);
         run.valid.push_back(solution.isValid());
         run.rover.push_back(std::move(rover));
         run.base.push_back(std::move(base));
@@ -396,5 +406,91 @@ TEST(RtkDopplerSlipBaseSpanTest, RealSlipIsStillDetectedWithAlternatingBaseEpoch
             EXPECT_EQ(run.l5_slips[epoch], at_slip && c.l5 != 0.0 ? 1 : 0)
                 << c.name << " slip, epoch " << epoch;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Common-mode Doppler residual (RTKConfig::doppler_slip_remove_common_bias).
+//
+// The rover carrier phase carries the rover clock drift while its Doppler does
+// not, so the single-difference phase runs away from the Doppler prediction by
+// drift * span on every satellite and signal (30 m/s * 0.2 s = 6 m here).
+// ---------------------------------------------------------------------------
+
+TEST(RtkDopplerSlipCommonBiasTest, DopplerWithoutClockDriftFlagsEverySatelliteByDefault) {
+    BaseSpanScenario scenario;
+    scenario.doppler_without_rover_drift = true;
+    scenario.with_l2 = true;
+    scenario.with_l5 = true;
+    const BaseSpanRun run = runBaseSpanScenario(scenario);
+    // Every epoch after the first flags every satellite on every frequency.
+    const int satellites = static_cast<int>(run.rover[0].observations.size()) / 3;
+    ASSERT_GE(satellites, 4);
+    for (int epoch = 1; epoch < scenario.epochs; ++epoch) {
+        EXPECT_EQ(run.l1_slips[epoch], satellites) << "epoch " << epoch;
+    }
+    EXPECT_GT(total(run.l2_slips), 0);
+    EXPECT_GT(total(run.l5_slips), 0);
+}
+
+TEST(RtkDopplerSlipCommonBiasTest, CommonBiasRemovalClearsClockDriftFalseSlips) {
+    BaseSpanScenario scenario;
+    scenario.doppler_without_rover_drift = true;
+    scenario.remove_common_bias = true;
+    scenario.with_l2 = true;
+    scenario.with_l5 = true;
+    scenario.base_offset_s = alternatingBaseOffsetS;
+    const BaseSpanRun run = runBaseSpanScenario(scenario);
+    for (int epoch = 0; epoch < scenario.epochs; ++epoch) {
+        EXPECT_EQ(run.l1_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l5_slips[epoch], 0) << "epoch " << epoch;
+    }
+    // The removed term is the phase-only drift over one span: 30 m/s * 0.2 s.
+    for (int epoch = 1; epoch < scenario.epochs; ++epoch) {
+        EXPECT_NEAR(run.common_bias_m[epoch], 6.0, 1.0e-3) << "epoch " << epoch;
+    }
+}
+
+TEST(RtkDopplerSlipCommonBiasTest, CommonBiasRemovalKeepsConsistentDataClean) {
+    BaseSpanScenario scenario;
+    scenario.remove_common_bias = true;
+    scenario.with_l2 = true;
+    scenario.with_l5 = true;
+    scenario.base_offset_s = alternatingBaseOffsetS;
+    scenario.smallest_threshold = true;
+    const BaseSpanRun run = runBaseSpanScenario(scenario);
+    for (int epoch = 0; epoch < scenario.epochs; ++epoch) {
+        EXPECT_EQ(run.l1_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l5_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_NEAR(run.common_bias_m[epoch], 0.0, 1.0e-3) << "epoch " << epoch;
+    }
+}
+
+TEST(RtkDopplerSlipCommonBiasTest, RealSlipIsStillDetectedAfterCommonBiasRemoval) {
+    BaseSpanScenario clean;
+    clean.doppler_without_rover_drift = true;
+    clean.remove_common_bias = true;
+    clean.with_l2 = true;
+    clean.with_l5 = true;
+    clean.smallest_threshold = true;
+    const BaseSpanRun reference = runBaseSpanScenario(clean);
+    EXPECT_EQ(total(reference.l1_slips), 0);
+    EXPECT_EQ(total(reference.l2_slips), 0);
+    EXPECT_EQ(total(reference.l5_slips), 0);
+
+    const uint8_t prn = reference.rover[0].observations.at(2).satellite.prn;
+    BaseSpanScenario slipped = clean;
+    slipped.slip_epoch = 9;
+    slipped.slip_prn = prn;
+    slipped.slip_l1_cycles = 1.0;   // 0.19 m
+    slipped.slip_l5_cycles = -1.0;  // 0.25 m
+    const BaseSpanRun run = runBaseSpanScenario(slipped);
+    for (int epoch = 0; epoch < slipped.epochs; ++epoch) {
+        const bool at_slip = epoch == slipped.slip_epoch;
+        EXPECT_EQ(run.l1_slips[epoch], at_slip ? 1 : 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l2_slips[epoch], 0) << "epoch " << epoch;
+        EXPECT_EQ(run.l5_slips[epoch], at_slip ? 1 : 0) << "epoch " << epoch;
     }
 }

@@ -176,6 +176,7 @@ struct SolveConfig {
     bool enable_canyon_carrier_prior = false;
     double cycle_slip_threshold = 0.05;
     double doppler_slip_threshold = 0.20;
+    bool doppler_slip_remove_common_bias = false;
     double code_slip_threshold = 5.0;
     bool use_dynamic_slip_threshold_floor = true;
     bool enable_adaptive_dynamic_slip_thresholds = false;
@@ -1447,6 +1448,9 @@ void printAdvancedUsage(const char* program_name) {
         << "  --cycle-slip-threshold <m> Geometry-free L1/L2 slip threshold (default: 0.05)\n"
         << "  --doppler-slip-threshold <m>\n"
         << "                             Doppler-predicted phase slip threshold (default: 0.20)\n"
+        << "  --doppler-slip-common-bias Remove the per-epoch median Doppler residual (receiver\n"
+        << "                             clock drift in the phase but not in the Doppler, or the\n"
+        << "                             reverse) before the Doppler slip test (default: off)\n"
         << "  --code-slip-threshold <m>  Code-minus-phase slip threshold (default: 5.0)\n"
         << "  --strict-dynamic-slip-thresholds\n"
         << "                             Use configured slip thresholds in dynamic RTK without protective floors\n"
@@ -2627,6 +2631,8 @@ SolveConfig parseArguments(int argc, char* argv[]) {
             config.cycle_slip_threshold = libgnss_apps::optionDouble(arg, argv[++i]);
         } else if (arg == "--doppler-slip-threshold" && i + 1 < argc) {
             config.doppler_slip_threshold = libgnss_apps::optionDouble(arg, argv[++i]);
+        } else if (arg == "--doppler-slip-common-bias") {
+            config.doppler_slip_remove_common_bias = true;
         } else if (arg == "--code-slip-threshold" && i + 1 < argc) {
             config.code_slip_threshold = libgnss_apps::optionDouble(arg, argv[++i]);
         } else if (arg == "--strict-dynamic-slip-thresholds") {
@@ -3647,6 +3653,7 @@ int main(int argc, char* argv[]) {
         rtk_config.enable_canyon_carrier_prior = config.enable_canyon_carrier_prior;
         rtk_config.cycle_slip_threshold = config.cycle_slip_threshold;
         rtk_config.doppler_slip_threshold = config.doppler_slip_threshold;
+        rtk_config.doppler_slip_remove_common_bias = config.doppler_slip_remove_common_bias;
         rtk_config.code_slip_threshold = config.code_slip_threshold;
         rtk_config.use_dynamic_slip_threshold_floor = config.use_dynamic_slip_threshold_floor;
         rtk_config.enable_adaptive_dynamic_slip_thresholds =

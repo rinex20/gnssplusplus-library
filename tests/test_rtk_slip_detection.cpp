@@ -11,6 +11,9 @@ namespace {
 using libgnss::rtk_slip_detection::detectDopplerSlip;
 using libgnss::rtk_slip_detection::detectDopplerSlipWithBaseSpan;
 using libgnss::rtk_slip_detection::detectCodeSlip;
+using libgnss::rtk_slip_detection::detectDopplerSlipFromResidual;
+using libgnss::rtk_slip_detection::dopplerCommonBiasM;
+using libgnss::rtk_slip_detection::dopplerSlipResidualM;
 using libgnss::rtk_slip_detection::dopplerSpansDiffer;
 using libgnss::rtk_slip_detection::predictedSingleDifferencePhaseChangeM;
 using libgnss::rtk_slip_detection::singleDifferenceCodeMinusPhaseM;
@@ -420,6 +423,61 @@ TEST(RTKSlipDetectionTest, UnusableDopplerGivesNoPredictionWhenSpansDiffer) {
     EXPECT_EQ(predictedSingleDifferencePhaseChangeM(1003.2, 1000.0, 0.0, 0.2, 0.201), 0.0);
     EXPECT_EQ(predictedSingleDifferencePhaseChangeM(1003.2, 1000.0, -0.19, 0.2, 0.201), 0.0);
     EXPECT_EQ(predictedSingleDifferencePhaseChangeM(1003.2, 1000.0, kNaN, 0.2, 0.201), 0.0);
+}
+
+TEST(RTKSlipDetectionTest, DopplerResidualMatchesTheDetectorDecision) {
+    // |residual| > threshold is the decision detectDopplerSlipWithBaseSpan() takes, with
+    // equal, unknown and different base spans.
+    const double wavelength_m = 0.190293672798365;
+    const double base_spans[] = {0.2, std::numeric_limits<double>::quiet_NaN(), 0.201, 0.199};
+    const double current_phases[] = {10.0, 10.15, 10.4, 9.5, 12.0};
+    for (const double base_span_s : base_spans) {
+        for (const double current : current_phases) {
+            const double residual = dopplerSlipResidualM(10.0, current, -1003.2, -1000.0,
+                                                         wavelength_m, 0.2, base_span_s);
+            ASSERT_TRUE(std::isfinite(residual));
+            EXPECT_EQ(std::abs(residual) > 0.2,
+                      detectDopplerSlipWithBaseSpan(10.0, current, -1003.2, -1000.0,
+                                                    wavelength_m, 0.2, base_span_s, 0.2))
+                << "base span " << base_span_s << ", current " << current;
+            EXPECT_EQ(detectDopplerSlipFromResidual(residual, 0.0, 0.2),
+                      detectDopplerSlipWithBaseSpan(10.0, current, -1003.2, -1000.0,
+                                                    wavelength_m, 0.2, base_span_s, 0.2));
+        }
+    }
+    EXPECT_TRUE(std::isnan(dopplerSlipResidualM(kNaN, 1.0, 0.0, 0.0, wavelength_m, 0.2, 0.2)));
+    EXPECT_TRUE(std::isnan(dopplerSlipResidualM(1.0, 1.0, 0.0, 0.0, wavelength_m, 0.0, 0.2)));
+    EXPECT_TRUE(std::isnan(dopplerSlipResidualM(1.0, 1.0, 0.0, 0.0, wavelength_m, kNaN, 0.2)));
+}
+
+TEST(RTKSlipDetectionTest, DopplerCommonBiasIsTheMedianOfFiniteResiduals) {
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({48.8, 48.9, 49.0, 48.7, 55.0}), 48.8);
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({1.0, 2.0, 3.0, 10.0}), 2.5);
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({1.0, kNaN, 2.0, 3.0, 4.0}), 2.5);
+    // Too few residuals for a clean majority: no common term.
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({48.8, 48.9, 49.0}), 0.0);
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({48.8, 48.9, kNaN, 49.0}), 0.0);
+    EXPECT_DOUBLE_EQ(dopplerCommonBiasM({}), 0.0);
+}
+
+TEST(RTKSlipDetectionTest, SlipStandsOutOfTheCommonBias) {
+    // Six satellites share a 48.8 m clock-drift residual, one also slipped by a cycle.
+    const double wavelength_m = 0.190293672798365;
+    const std::vector<double> residuals = {48.80, 48.82, 48.79, 48.81, 48.80 + wavelength_m,
+                                           48.78};
+    const double bias = dopplerCommonBiasM(residuals);
+    int slips = 0;
+    for (std::size_t i = 0; i < residuals.size(); ++i) {
+        const bool slip = detectDopplerSlipFromResidual(residuals[i], bias, 0.10);
+        EXPECT_EQ(slip, i == 4) << "index " << i;
+        slips += slip ? 1 : 0;
+        // Without the common term every satellite fails the test.
+        EXPECT_TRUE(detectDopplerSlipFromResidual(residuals[i], 0.0, 0.10));
+    }
+    EXPECT_EQ(slips, 1);
+    EXPECT_FALSE(detectDopplerSlipFromResidual(std::numeric_limits<double>::quiet_NaN(), 0.0,
+                                               0.10));
+    EXPECT_FALSE(detectDopplerSlipFromResidual(1.0, 0.0, 0.0));
 }
 
 }  // namespace

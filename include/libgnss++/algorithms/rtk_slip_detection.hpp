@@ -1,6 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
+#include <vector>
 
 namespace libgnss::rtk_slip_detection {
 
@@ -120,6 +124,93 @@ inline bool detectDopplerSlipWithBaseSpan(double previous_sd_phase_m,
     const double predicted_delta_m = predictedSingleDifferencePhaseChangeM(
         rover_doppler_hz, base_doppler_hz, wavelength_m, rover_span_s, base_span_s);
     return std::abs(observed_delta_m - predicted_delta_m) > threshold_m;
+}
+
+// ---------------------------------------------------------------------------
+// Common-mode Doppler residual removal.
+//
+// Some receivers steer (or smooth) the carrier phase with the receiver clock
+// but report Doppler without the clock drift, or the other way round. The
+// single-difference phase then drifts away from the Doppler prediction by the
+// rover-minus-base clock drift: the same number of meters per second for every
+// satellite and every signal (e.g. 244 m/s, about 1282 Hz on L1, changing in
+// steps as the receiver steers its clock). Every satellite fails the Doppler
+// test on every epoch and the ambiguities never converge.
+//
+// A slip is a per-satellite event, so the per-epoch median of the residuals
+// over all satellites and signals estimates the common term; the test then
+// compares each residual against that median. Without the common term the
+// median is close to zero and the decision is practically unchanged.
+// ---------------------------------------------------------------------------
+
+// The median needs a clean majority; with fewer residuals than this the
+// common term is not estimated (0 is returned) and the plain test applies.
+inline constexpr std::size_t kDopplerCommonBiasMinSamples = 4;
+
+// Observed minus Doppler-predicted single-difference phase change (m) between
+// two detector calls, i.e. the quantity detectDopplerSlipWithBaseSpan()
+// compares with its threshold (before taking the absolute value). NaN when
+// the inputs fail the same guards (the detector then reports no slip).
+inline double dopplerSlipResidualM(double previous_sd_phase_m,
+                                   double current_sd_phase_m,
+                                   double rover_doppler_hz,
+                                   double base_doppler_hz,
+                                   double wavelength_m,
+                                   double rover_span_s,
+                                   double base_span_s) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(previous_sd_phase_m) ||
+        !std::isfinite(current_sd_phase_m) ||
+        !std::isfinite(rover_span_s) ||
+        rover_span_s <= 0.0) {
+        return nan;
+    }
+    double predicted_delta_m = 0.0;
+    if (!dopplerSpansDiffer(rover_span_s, base_span_s)) {
+        const double sd_range_rate_mps =
+            singleDifferenceRangeRateMps(rover_doppler_hz, base_doppler_hz, wavelength_m);
+        if (!std::isfinite(sd_range_rate_mps)) {
+            return nan;
+        }
+        predicted_delta_m = sd_range_rate_mps * rover_span_s;
+    } else {
+        predicted_delta_m = predictedSingleDifferencePhaseChangeM(
+            rover_doppler_hz, base_doppler_hz, wavelength_m, rover_span_s, base_span_s);
+    }
+    return (current_sd_phase_m - previous_sd_phase_m) - predicted_delta_m;
+}
+
+// Median of the finite residuals (m), or 0 when fewer than
+// kDopplerCommonBiasMinSamples of them are finite.
+inline double dopplerCommonBiasM(std::vector<double> residuals_m) {
+    residuals_m.erase(std::remove_if(residuals_m.begin(), residuals_m.end(),
+                                     [](double value) { return !std::isfinite(value); }),
+                      residuals_m.end());
+    if (residuals_m.size() < kDopplerCommonBiasMinSamples) {
+        return 0.0;
+    }
+    const std::size_t mid = residuals_m.size() / 2;
+    std::nth_element(residuals_m.begin(), residuals_m.begin() + mid, residuals_m.end());
+    const double upper = residuals_m[mid];
+    if (residuals_m.size() % 2 == 1) {
+        return upper;
+    }
+    const double lower = *std::max_element(residuals_m.begin(), residuals_m.begin() + mid);
+    return 0.5 * (lower + upper);
+}
+
+// The Doppler slip test on a residual from dopplerSlipResidualM() after the
+// common term from dopplerCommonBiasM() is taken out.
+inline bool detectDopplerSlipFromResidual(double residual_m,
+                                          double common_bias_m,
+                                          double threshold_m) {
+    if (!std::isfinite(residual_m) ||
+        !std::isfinite(common_bias_m) ||
+        !std::isfinite(threshold_m) ||
+        threshold_m <= 0.0) {
+        return false;
+    }
+    return std::abs(residual_m - common_bias_m) > threshold_m;
 }
 
 inline double singleDifferenceCodeMinusPhaseM(double rover_code_m,
